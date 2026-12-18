@@ -1,0 +1,83 @@
+name: Metal image filtering
+
+on:
+  push:
+    branches: [check/metal-791]
+
+permissions:
+  contents: read
+
+jobs:
+  metal:
+    if: github.repository == 'omerarslan0/gpui'
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      REGRESSION: enlarged_images_filter_colors_in_proportion_to_alpha
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: f01654b134449e674d3b3e28b8f6d15b79bd2c2d
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Identify the Metal device
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun swift -e 'import Metal
+          guard let gpu = MTLCreateSystemDefaultDevice() else { fatalError("No Metal device") }
+          print("Metal device: " + gpu.name)' | tee -a "$GITHUB_STEP_SUMMARY"
+          git log -2 --oneline
+
+      - name: Test the patched renderer
+        run: |
+          cargo test --locked -p gpui_platform --features headless-renderer --test renderer \
+            -- --test-threads=1 | tee "$RUNNER_TEMP/renderer.log"
+          grep -Fx "test $REGRESSION ... ok" "$RUNNER_TEMP/renderer.log" >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'test result: ok. 16 passed;' "$RUNNER_TEMP/renderer.log" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Test Metal pipelines and atlas
+        run: |
+          cargo test --locked -p gpui_renderer_metal --features headless-renderer --lib \
+            -- --test-threads=1 | tee "$RUNNER_TEMP/metal.log"
+          grep -E '^test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/metal.log" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Reproduce the original fringe on the parent commit
+        run: |
+          base="$RUNNER_TEMP/before"
+          git worktree add --detach "$base" HEAD^
+          cp crates/gpui_platform/tests/renderer.rs "$base/crates/gpui_platform/tests/"
+          cd "$base"
+          if cargo test --locked -p gpui_platform --features headless-renderer --test renderer \
+            "$REGRESSION" -- --exact > "$RUNNER_TEMP/before.log" 2>&1; then
+            echo "The original renderer unexpectedly passed the regression test"
+            exit 1
+          fi
+          tail -n 30 "$RUNNER_TEMP/before.log"
+          grep -Fx "test $REGRESSION ... FAILED" "$RUNNER_TEMP/before.log"
+          grep -E 'pixel \(32, 4\) was \[6[0-7], 0, 6[0-7], 255\], expected \[128, 0, 0, 255\]' \
+            "$RUNNER_TEMP/before.log" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check visual invariants and render sample scenes
+        run: |
+          bash crates/gpui_visual_tests/fonts/fetch-cjk-font.sh
+          cargo test --locked -p gpui_visual_tests --features test-support --test invariants
+          cargo run --locked -p gpui_visual_tests --features test-support --bin render_scenes -- \
+            --scene sprites --scene image_fit --scene opacity_blend --out target/metal-scenes
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: metal-images
+          retention-days: 7
+          path: |
+            target/metal-scenes
+            target/tmp/visual_invariants/*.png
