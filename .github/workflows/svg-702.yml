@@ -1,0 +1,44 @@
+name: SVG mask checks
+
+on:
+  push:
+    branches: [check/svg-702]
+
+permissions:
+  contents: read
+
+jobs:
+  renderer:
+    if: github.repository == 'omerarslan0/gpui'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify the tested revision
+        shell: bash
+        run: |
+          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/svg-702.yml'
+          git log -1 --oneline HEAD^ >> "$GITHUB_STEP_SUMMARY"
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-deps
+      - name: Check for a Metal device
+        if: runner.os == 'macOS'
+        run: |
+          xcrun swift -e 'import Metal
+          guard let gpu = MTLCreateSystemDefaultDevice() else { fatalError("No Metal device") }
+          print("Metal device: " + gpu.name)'
+      - name: Exercise SVG resizing in GPUI
+        run: cargo test --locked -p gpui --lib elements::svg::tests::resizing_external_svg_reuses_raster_mask -- --exact
+      - name: Read back pixels from the platform renderer
+        run: cargo test --locked -p gpui_platform --features headless-renderer --test renderer -- --test-threads=1
